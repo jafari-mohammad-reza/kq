@@ -1,0 +1,5 @@
+append-id1_{"id":"id1","text":"bad"}
+invalid line
+append-id2_{"id":"id2","text":"ok"}
+remove-id1
+remove-id2

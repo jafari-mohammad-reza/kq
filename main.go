@@ -28,7 +28,11 @@ func main() {
 	}
 	log.Printf("running server on %d", conf.Port)
 	defer server.Close()
-	storage := NewStorage()
+	storage, err := NewStorage()
+	if err != nil {
+		log.Fatalf("failed to create new storage: %s", err.Error())
+		return
+	}
 	for {
 		conn, err := server.Accept()
 		if err != nil {

@@ -1,95 +1,130 @@
 package main
 
 import (
-	"sync"
+	"fmt"
+	"os"
 	"testing"
 )
 
-func TestStorage_BasicEnqueueDequeue(t *testing.T) {
-	s := NewStorage()
+func TestStorage_BasicOperations(t *testing.T) {
+	os.Remove("aof")
+
+	s, err := NewStorage()
+	if err != nil {
+		t.Fatalf("NewStorage failed: %v", err)
+	}
+	defer s.Close()
 
 	msg1 := Message{ID: "1", Text: "hello"}
 	msg2 := Message{ID: "2", Text: "world"}
 
 	if !s.Enqueue(msg1) {
-		t.Fatal("enqueue failed")
+		t.Fatal("Enqueue msg1 failed")
 	}
 	if !s.Enqueue(msg2) {
-		t.Fatal("enqueue failed")
+		t.Fatal("Enqueue msg2 failed")
 	}
 
 	if s.Enqueue(msg1) {
-		t.Fatal("duplicate enqueue should fail")
+		t.Fatal("Duplicate enqueue should return false")
 	}
 
 	m, ok := s.Dequeue()
 	if !ok || m.ID != "1" || m.Text != "hello" {
-		t.Fatal("dequeue wrong")
+		t.Fatalf("Dequeue got %+v, want msg1", m)
 	}
 
 	m, ok = s.Dequeue()
 	if !ok || m.ID != "2" || m.Text != "world" {
-		t.Fatal("dequeue wrong")
+		t.Fatalf("Dequeue got %+v, want msg2", m)
 	}
 
 	_, ok = s.Dequeue()
 	if ok {
-		t.Fatal("dequeue on empty should fail")
+		t.Fatal("Dequeue on empty should return false")
 	}
 }
 
-func benchmarkStorage(b *testing.B, producers, consumers int) {
-	s := NewStorage()
-	n := b.N
+func TestStorage_PersistenceAcrossRestart(t *testing.T) {
+	os.Remove("aof")
 
-	var wg sync.WaitGroup
-	wg.Add(producers + consumers)
+	{
+		s, err := NewStorage()
+		if err != nil {
+			t.Fatalf("NewStorage failed: %v", err)
+		}
 
-	b.ResetTimer()
+		s.Enqueue(Message{ID: "a", Text: "alpha"})
+		s.Enqueue(Message{ID: "b", Text: "beta"})
+		s.Dequeue()
 
-	for p := 0; p < producers; p++ {
-		go func() {
-			defer wg.Done()
-			for i := 0; i < n/producers; i++ {
-				msg := Message{ID: string(rune(i)), Text: "msg"}
-				for !s.Enqueue(msg) {
-				}
-			}
-		}()
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
 	}
 
-	for c := 0; c < consumers; c++ {
-		go func() {
-			defer wg.Done()
-			received := 0
-			target := n / consumers
-			for received < target {
-				if _, ok := s.Dequeue(); ok {
-					received++
-				}
-			}
-		}()
+	s2, err := NewStorage()
+	if err != nil {
+		t.Fatalf("Second NewStorage failed: %v", err)
+	}
+	defer s2.Close()
+
+	m, ok := s2.Dequeue()
+	if !ok || m.ID != "b" || m.Text != "beta" {
+		t.Fatalf("After restart, expected msg b, got %+v", m)
 	}
 
-	wg.Wait()
+	_, ok = s2.Dequeue()
+	if ok {
+		t.Fatal("After restart, queue should be empty after one dequeue")
+	}
 }
 
-func BenchmarkStorage_1P1C(b *testing.B) {
-	benchmarkStorage(b, 1, 1)
+func TestStorage_FullQueue(t *testing.T) {
+	os.Remove("aof")
+
+	s, err := NewStorage()
+	if err != nil {
+		t.Fatalf("NewStorage failed: %v", err)
+	}
+	defer s.Close()
+
+	capacity := 1 << 16
+	for i := 0; i < capacity; i++ {
+		id := fmt.Sprintf("msg-%d", i)
+		if !s.Enqueue(Message{ID: id, Text: "msg"}) {
+			t.Fatalf("Failed to enqueue at %d", i)
+		}
+	}
+
+	if s.Enqueue(Message{ID: "extra", Text: "should fail"}) {
+		t.Fatal("Enqueue on full queue should return false")
+	}
 }
 
-func BenchmarkStorage_2P2C(b *testing.B) {
-	benchmarkStorage(b, 2, 2)
-}
+func TestStorage_CorruptedAOFRecovery(t *testing.T) {
+	os.Remove("aof")
 
-func BenchmarkStorage_4P4C(b *testing.B) {
-	benchmarkStorage(b, 4, 4)
-}
+	f, _ := os.Create("aof")
+	f.WriteString("append-id1_{\"id\":\"id1\",\"text\":\"bad\"}\n")
+	f.WriteString("invalid line\n")
+	f.WriteString("append-id2_{\"id\":\"id2\",\"text\":\"ok\"}\n")
+	f.WriteString("remove-id1\n")
+	f.Close()
 
-func BenchmarkStorage_8P8C(b *testing.B) {
-	benchmarkStorage(b, 8, 8)
-}
+	s, err := NewStorage()
+	if err != nil {
+		t.Fatalf("NewStorage with corrupted AOF failed: %v", err)
+	}
+	defer s.Close()
 
-func BenchmarkStorage_16P16C(b *testing.B) {
-	benchmarkStorage(b, 16, 16)
+	m, ok := s.Dequeue()
+	if !ok || m.ID != "id2" {
+		t.Fatalf("Expected only id2 after recovery, got %+v", m)
+	}
+
+	_, ok = s.Dequeue()
+	if ok {
+		t.Fatal("Queue should have only one valid message")
+	}
 }
